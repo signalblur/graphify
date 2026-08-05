@@ -421,3 +421,37 @@ def test_infer_is_stable_across_runs():
         ("repoA", "a1", "SessionValidator"),
     ])
     assert infer_links(G) == infer_links(G)
+
+
+def test_workspace_is_discoverable_from_main_help(capsys, monkeypatch):
+    """A feature absent from `graphify --help` does not exist: nothing — human or agent —
+    reading the top-level help would learn that cross-repo links are available at all."""
+    import sys as _sys
+
+    from graphify.__main__ import main
+
+    monkeypatch.setattr(_sys, "argv", ["graphify", "--help"])
+    main()
+    captured = capsys.readouterr().out
+    assert "workspace <cmd>" in captured, "`workspace` missing from `graphify --help`"
+    for sub in ("link", "infer", "sync", "status"):
+        assert sub in captured, f"workspace subcommand {sub!r} missing from help text"
+
+
+def test_workspace_usage_examples_use_neutral_placeholders():
+    """Usage-string examples are the easiest place for a real project name to reach a public
+    repo — they get written from whatever the author had in working memory. Allowlist the
+    example repo tags rather than denylisting known-bad ones, so the guard also catches the
+    name nobody thought to add to a list (and so the list itself carries no real names)."""
+    import re
+
+    from graphify.workspace_cli import _USAGE
+
+    endpoints = re.findall(r"['\"]([\w.-]+)::([\w.-]+)['\"]", _USAGE)
+    assert endpoints, "the usage string should carry at least one example endpoint"
+    placeholders = {"repo", "repoa", "repob", "mobile", "api", "web", "app", "svc", "worker"}
+    for repo, _node in endpoints:
+        assert repo.lower() in placeholders, (
+            f"example repo tag {repo!r} is not a neutral placeholder; use one of "
+            f"{sorted(placeholders)} so no real project name ships in a public fork"
+        )
