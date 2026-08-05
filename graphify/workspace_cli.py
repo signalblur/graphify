@@ -7,6 +7,7 @@ global graph already uses for its node ids.
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 from graphify.workspace import (
     DECLARED,
@@ -17,6 +18,7 @@ from graphify.workspace import (
     infer_links,
     record_proposals,
     repo_roots_from_manifest,
+    roots_under,
     workspace_link,
     workspace_list,
     workspace_path,
@@ -31,9 +33,12 @@ _USAGE = """Usage: graphify workspace <command>
                                   remove declared link(s)
   list [--declared | --inferred]  show recorded links
   infer [--repos a,b] [--apply] [--relation R] [--max-fanout N] [--scan-source]
-                                  propose links from shared labels, declared package
+        [--source-root DIR]       propose links from shared labels, declared package
                                   dependencies, and (with --scan-source) shared route,
-                                  env-var and GraphQL-operation literals
+                                  env-var and GraphQL-operation literals.
+                                  --source-root DIR finds each repo's checkout at
+                                  DIR/<tag>; needed when the graphs were written
+                                  outside the trees they describe (extract --out)
   sync [--declared-only]          re-apply links to the global graph
   status                          repos, link counts, and what is unresolved
   path                            print the workspace manifest path
@@ -168,6 +173,25 @@ def _cmd_infer(argv: list) -> int:
     # Checkout roots turn on the evidence signals. Resolving them costs one manifest read;
     # without them infer falls back to label agreement alone, which is what it used to be.
     roots = repo_roots_from_manifest(repos)
+
+    # The manifest infers a checkout from where that repo's graph.json sits, which is wrong
+    # whenever `extract --out` wrote the graph outside the tree it describes — and wrong
+    # *silently*, because the output directory exists and simply contains no source, so the
+    # "no roots resolved" warning below never fires. --source-root states the layout
+    # instead: one directory holding a checkout per repo tag.
+    source_root = _opt(argv, "--source-root")
+    if source_root:
+        base = Path(source_root).expanduser()
+        if not base.is_dir():
+            return _fail(f"--source-root {source_root!r} is not a directory")
+        roots, missing = roots_under(base, repos)
+        if missing:
+            print(
+                f"warning: no checkout named {', '.join(missing)} under {base} — "
+                "those repos contribute label matches only",
+                file=sys.stderr,
+            )
+
     if scan_source and not roots:
         print(
             "warning: --scan-source needs the repos' checkouts, and none of the "

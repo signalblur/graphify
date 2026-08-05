@@ -522,6 +522,29 @@ def _merge_proposals(proposals: list) -> list:
 
 # ── evidence signals: tokens two repos actually share on disk ─────────────────
 
+def roots_under(base, repos=None):
+    """Resolve each registered repo tag to ``base/<tag>``.
+
+    Returns ``(roots, missing)``. Used by ``--source-root``, which exists because the
+    manifest derives a checkout from where that repo's ``graph.json`` sits — wrong, and
+    wrong silently, whenever ``extract --out`` wrote the graph outside the tree it
+    describes. ``missing`` is reported rather than dropped: a tag with no checkout under
+    ``base`` is usually a typo in the path, not a repo that legitimately has no source.
+    """
+    from graphify.global_graph import global_list
+
+    roots, missing = {}, []
+    for tag in global_list():
+        if repos and tag not in repos:
+            continue
+        candidate = Path(base) / tag
+        if candidate.is_dir():
+            roots[tag] = candidate
+        else:
+            missing.append(tag)
+    return roots, sorted(missing)
+
+
 def repo_roots_from_manifest(repos: "list[str] | None" = None) -> dict:
     """Map each registered repo tag to its checkout root.
 

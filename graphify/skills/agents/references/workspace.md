@@ -80,6 +80,17 @@ grandparent; a repo whose tree has moved is skipped. Package manifests are read 
 checkouts resolve. `--scan-source` adds the expensive half: reading source files for shared
 literals.
 
+That grandparent rule is wrong whenever the graph was written outside the tree it
+describes — `graphify extract <repo> --out <elsewhere>`, which is what you do to keep a
+checkout pristine. The derived root is then the *output* directory: a directory that
+exists and contains no source, so the scan finds nothing and no warning fires. Pass
+`--source-root DIR` to state the layout instead — each repo's checkout is `DIR/<tag>`,
+and any tag with no directory there is named in a warning rather than skipped silently.
+
+```bash
+graphify workspace infer --scan-source --source-root ~/work/repos
+```
+
 Scoring follows the extraction spec's discrete rubric:
 
 | Score | Signal | Needs |
@@ -138,7 +149,8 @@ graphify workspace status                      projects, link counts, unresolved
 graphify workspace link <a> <b> [--relation R] [--evidence E]
 graphify workspace unlink <a> <b> [--relation R]
 graphify workspace list [--declared|--inferred]
-graphify workspace infer [--repos a,b] [--relation R] [--max-fanout N] [--scan-source] [--apply]
+graphify workspace infer [--repos a,b] [--relation R] [--max-fanout N] [--scan-source]
+                         [--source-root DIR] [--apply]
 graphify workspace sync [--declared-only]
 graphify workspace path
 ```

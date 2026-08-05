@@ -856,3 +856,60 @@ def test_workspace_usage_examples_use_neutral_placeholders():
             f"example repo tag {repo!r} is not a neutral placeholder; use one of "
             f"{sorted(placeholders)} so no real project name ships in a public fork"
         )
+
+
+# ── --source-root ────────────────────────────────────────────────────────────
+
+def test_manifest_roots_point_at_the_output_dir_when_extract_wrote_out_of_tree(tmp_path):
+    """The failure --source-root exists for. `extract --out` puts graph.json beside the
+    output dir, not the checkout, so the manifest-derived root is a real directory that
+    simply contains no source — which means --scan-source scans the wrong tree and finds
+    nothing, with no warning, because a root *did* resolve."""
+    from graphify.workspace import repo_roots_from_manifest
+
+    checkout = tmp_path / "repos" / "api"
+    (checkout / "src").mkdir(parents=True)
+    (checkout / "src" / "handler.py").write_text("class GraphqlHandler: pass", encoding="utf-8")
+    out_dir = tmp_path / "graphs" / "api" / "graphify-out"
+    out_dir.mkdir(parents=True)
+    (out_dir / "graph.json").write_text("{}", encoding="utf-8")
+
+    with _sandbox(tmp_path):
+        with patch("graphify.global_graph.global_list", return_value={
+            "api": {"source_path": str(out_dir / "graph.json")},
+        }):
+            roots = repo_roots_from_manifest()
+            assert roots["api"] == out_dir.parent, "manifest resolves to the output dir"
+            assert roots["api"] != checkout
+            assert not list(roots["api"].rglob("*.py")), (
+                "the wrongly-resolved root holds no source, so the scan silently yields "
+                "nothing rather than failing"
+            )
+
+
+def test_roots_under_maps_tags_to_checkouts_and_reports_the_missing(tmp_path):
+    from graphify.workspace import roots_under
+
+    base = tmp_path / "repos"
+    (base / "api").mkdir(parents=True)
+    (base / "web").mkdir(parents=True)
+
+    with patch("graphify.global_graph.global_list", return_value={
+        "api": {}, "web": {}, "gone": {},
+    }):
+        roots, missing = roots_under(base)
+        assert roots == {"api": base / "api", "web": base / "web"}
+        assert missing == ["gone"], "a tag with no checkout is reported, not dropped"
+
+
+def test_roots_under_honours_the_repos_filter(tmp_path):
+    from graphify.workspace import roots_under
+
+    base = tmp_path / "repos"
+    (base / "api").mkdir(parents=True)
+    (base / "web").mkdir(parents=True)
+
+    with patch("graphify.global_graph.global_list", return_value={"api": {}, "web": {}}):
+        roots, missing = roots_under(base, repos=["api"])
+        assert set(roots) == {"api"}
+        assert missing == []
