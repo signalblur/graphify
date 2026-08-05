@@ -300,10 +300,19 @@ def _ambiguous_message(repo_tag: str, spec: str, matches: list, nodes: dict) -> 
 
 # ── applying links to the graph ───────────────────────────────────────────────
 
-def _edge_attrs(link: dict) -> dict:
-    """Edge payload for a link, inside the schema the rest of graphify validates."""
+def _edge_attrs(link: dict, src: str, tgt: str) -> dict:
+    """Edge payload for a link, inside the schema the rest of graphify validates.
+
+    ``_src``/``_tgt`` carry the direction. The global graph is stored undirected, so
+    networkx is free to serialize an edge in either orientation — and readers that force
+    ``directed=True`` (affected, query, path) would then read a reversed dependency.
+    graphify's answer to that is these markers (#2309); a cross-repo edge needs them for
+    the same reason every extracted edge does.
+    """
     inferred = link.get("provenance") == INFERRED
     return {
+        "_src": src,
+        "_tgt": tgt,
         "relation": link.get("relation", DEFAULT_RELATION),
         # VALID_CONFIDENCES is {EXTRACTED, INFERRED, AMBIGUOUS}; a declared link is an
         # asserted fact, so it takes EXTRACTED. The finer DECLARED/INFERRED distinction
@@ -345,7 +354,7 @@ def apply_links(G: nx.Graph, *, declared_only: bool = False) -> dict:
         if src == tgt:
             ambiguous.append({"link": link, "reason": "source and target resolved to the same node"})
             continue
-        G.add_edge(src, tgt, **_edge_attrs(link))
+        G.add_edge(src, tgt, **_edge_attrs(link, src, tgt))
         applied += 1
 
     return {"applied": applied, "pending": pending, "ambiguous": ambiguous}

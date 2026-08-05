@@ -40,6 +40,15 @@ Turn any folder of files into a navigable knowledge graph with community detecti
 /graphify query "<question>" --budget 1500            # cap answer at N tokens
 /graphify path "AuthModule" "Database"                # shortest path between two concepts
 /graphify explain "SwinTransformer"                   # plain-language explanation of a node
+
+# Multi-project workspace — many repos in one persistent graph
+/graphify workspace status                            # projects, links, cross-repo edges
+/graphify workspace link "app::ApiClient" "api::GraphqlHandler"   # declare a cross-repo dependency
+/graphify workspace link "app::X" "api::Y" --relation calls --evidence "mobile calls the action"
+/graphify workspace unlink "app::X" "api::Y"          # remove a declared link
+/graphify workspace list [--declared|--inferred]      # show recorded links
+/graphify workspace infer [--repos a,b] [--apply]     # propose links from label agreement
+/graphify workspace sync [--declared-only]            # re-apply links to the global graph
 ```
 
 ## What graphify is for
@@ -74,7 +83,7 @@ function Find-GraphifyPython {
     if (Get-Command uv -ErrorAction SilentlyContinue) {
         $uvDir = (uv tool dir 2>$null).Trim()
         if ($uvDir) {
-            $py = Join-Path $uvDir "graphifyy\Scripts\python.exe"
+            $py = Join-Path $uvDir "graphifyy-workspace\Scripts\python.exe"
             if (Test-Path $py) {
                 & $py -c "import graphify" 2>$null
                 if ($LASTEXITCODE -eq 0) { return $py }
@@ -85,7 +94,7 @@ function Find-GraphifyPython {
     if (Get-Command pipx -ErrorAction SilentlyContinue) {
         $venvs = (pipx environment --value PIPX_LOCAL_VENVS 2>$null).Trim()
         if ($venvs) {
-            $py = Join-Path $venvs "graphifyy\Scripts\python.exe"
+            $py = Join-Path $venvs "graphifyy-workspace\Scripts\python.exe"
             if (Test-Path $py) {
                 & $py -c "import graphify" 2>$null
                 if ($LASTEXITCODE -eq 0) { return $py }
@@ -106,14 +115,12 @@ function Find-GraphifyPython {
 # Try to find the right Python (uv → pipx → active env)
 $GRAPHIFY_PYTHON = Find-GraphifyPython
 
-# Not found — install then re-detect
+# Not found — fail loudly. This is the workspace fork, installed from a local checkout;
+# `uv tool install graphifyy` would replace it with upstream and take `graphify workspace`
+# with it, so never self-heal from PyPI.
 if (-not $GRAPHIFY_PYTHON) {
-    if (Get-Command uv -ErrorAction SilentlyContinue) {
-        uv tool install --upgrade graphifyy -q 2>&1 | Select-Object -Last 3
-    } else {
-        pip install graphifyy -q 2>&1 | Select-Object -Last 3
-    }
-    $GRAPHIFY_PYTHON = Find-GraphifyPython
+    Write-Error "graphify (workspace fork) is not importable. Reinstall from the local checkout - do NOT 'uv tool install graphifyy': uv tool install --force <path-to-graphify-fork>"
+    exit 1
 }
 
 # Save interpreter path — all subsequent steps read this
@@ -700,6 +707,20 @@ graphify query "<question>"
 ```
 
 Before traversal, expand the question against the graph's own vocabulary so a wording mismatch does not collapse the answer to noise. If the `graphify query` CLI is unavailable, fall back to an inline NetworkX traversal of `graphify-out/graph.json`. Answer using only what the graph output contains, and quote `source_location` when citing a specific fact. For that vocab-expansion step, the BFS/DFS traversal modes, the `--budget` cap, the NetworkX fallback, `save-result` feedback, and the `/graphify path` and `/graphify explain` flows, see `references/query.md`.
+
+---
+
+## For /graphify workspace — many repos, one graph
+
+When the user is working across several repositories that depend on each other and asks to search across them, or asks what in repo B breaks if repo A changes, use the workspace. It keeps every project in one persistent graph at `~/.graphify/global-graph.json` and adds the cross-repo edges that per-repo extraction cannot see.
+
+```bash
+graphify workspace status                     # what is in the workspace right now
+graphify query "<question>" --graph ~/.graphify/global-graph.json
+graphify affected "<node>" --graph ~/.graphify/global-graph.json --depth 3
+```
+
+Build each repo normally, register it with `graphify global add <repo>/graphify-out/graph.json --as <tag>`, then declare the links between them. A declared link is an asserted fact (`confidence: EXTRACTED`); an inferred one is a heuristic proposal (`confidence: INFERRED`) that carries its evidence. Never present an inferred cross-repo edge as established — say which class it is. Full flow, link syntax, inference heuristics and their limits: `references/workspace.md`.
 
 ---
 

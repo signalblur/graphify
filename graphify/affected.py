@@ -143,6 +143,39 @@ def resolve_seed(graph: nx.Graph, query: str) -> str | None:
     return None
 
 
+def _incoming_edges(graph: nx.Graph, current: str) -> "list[tuple[str, str, dict]]":
+    """Edges pointing INTO ``current``, honouring the ``_src``/``_tgt`` direction markers.
+
+    The stored arc is not reliable on its own. A graph saved undirected — which the
+    global multi-project graph always is — lets networkx serialize an edge in either
+    orientation, and :func:`load_graph` then forces ``directed=True``, making that
+    arbitrary choice load-bearing. An edge can therefore arrive reversed, which silently
+    truncates the walk.
+
+    graphify already records the real direction in ``_src``/``_tgt`` (#2309) and
+    query/path/export read it. Do the same here, and fall back to the stored arc when the
+    markers are absent so markerless graphs behave exactly as before.
+    """
+    if hasattr(graph, "in_edges"):
+        candidates = list(graph.in_edges(current, data=True))
+        candidates += list(graph.out_edges(current, data=True))
+    else:
+        candidates = [
+            (source, target, data)
+            for source, target, data in graph.edges(data=True)
+            if current in (source, target)
+        ]
+
+    incoming: list = []
+    for source, target, data in candidates:
+        true_source = data.get("_src") or source
+        true_target = data.get("_tgt") or target
+        if true_target != current or true_source == current:
+            continue
+        incoming.append((true_source, true_target, data))
+    return incoming
+
+
 def affected_nodes(
     graph: nx.Graph,
     seed: str,
@@ -180,15 +213,7 @@ def affected_nodes(
         current, current_depth = queue.popleft()
         if current_depth >= depth:
             continue
-        if hasattr(graph, "in_edges"):
-            incoming = graph.in_edges(current, data=True)
-        else:
-            incoming = (
-                (source, target, data)
-                for source, target, data in graph.edges(data=True)
-                if target == current
-            )
-        for source, _target, data in incoming:
+        for source, _target, data in _incoming_edges(graph, current):
             relation = str(data.get("relation", ""))
             if relation not in relation_set:
                 continue

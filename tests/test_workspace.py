@@ -182,6 +182,49 @@ def test_apply_links_stamps_declared_edge_inside_valid_enum(tmp_path):
         assert attrs["evidence"] == "mobile -> api"
 
 
+def test_cross_repo_edge_records_direction_markers(tmp_path):
+    """The global graph is undirected, so the stored arc may come back flipped. Direction
+    has to ride in _src/_tgt or impact analysis reads the dependency backwards."""
+    with _sandbox(tmp_path):
+        workspace_link("repoA", "a1", "repoB", "b1", relation="calls")
+        G = _two_repo_graph()
+        apply_links(G)
+        attrs = G.edges["repoA::a1", "repoB::b1"]
+        assert attrs["_src"] == "repoA::a1"
+        assert attrs["_tgt"] == "repoB::b1"
+
+
+def test_affected_follows_direction_markers_over_a_flipped_arc():
+    """Reproduces the real failure: networkx serialized the cross-repo edge reversed, so
+    'who breaks if the callee changes' returned nothing."""
+    from graphify.affected import affected_nodes
+
+    G = nx.DiGraph()
+    G.add_node("app::client", label="ApiClient", repo="app", source_file="src/client.ts")
+    G.add_node("api::handler", label="GraphqlHandler", repo="api", source_file="h.py")
+    # Arc stored backwards; the markers carry the truth: app::client calls api::handler.
+    G.add_edge("api::handler", "app::client", relation="calls",
+               _src="app::client", _tgt="api::handler")
+
+    hits = affected_nodes(G, "api::handler", depth=2)
+    assert [h.node_id for h in hits] == ["app::client"], (
+        "changing the api handler must surface the app client that calls it"
+    )
+
+
+def test_affected_ignores_markerless_edges_in_the_wrong_direction():
+    """Without markers the stored arc is all there is — behaviour must not change."""
+    from graphify.affected import affected_nodes
+
+    G = nx.DiGraph()
+    G.add_node("a", label="A", source_file="a.py")
+    G.add_node("b", label="B", source_file="b.py")
+    G.add_edge("a", "b", relation="calls")
+
+    assert [h.node_id for h in affected_nodes(G, "b", depth=2)] == ["a"]
+    assert affected_nodes(G, "a", depth=2) == []
+
+
 def test_apply_links_is_idempotent(tmp_path):
     with _sandbox(tmp_path):
         workspace_link("repoA", "a1", "repoB", "b1")

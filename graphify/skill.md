@@ -98,7 +98,7 @@ if [ -z "$PYTHON" ]; then PYTHON="python3"; fi
 if ! "$PYTHON" -c "import graphify" 2>/dev/null; then
     echo "graphify (workspace fork) is not importable." >&2
     echo "Reinstall from the local checkout — do NOT 'uv tool install graphifyy':" >&2
-    echo "    uv tool install --force \$GRAPHIFY_FORK_PATH" >&2
+    echo "    uv tool install --force <path-to-graphify-fork>" >&2
     exit 1
 fi
 # Write interpreter path for all subsequent steps (persists across invocations)

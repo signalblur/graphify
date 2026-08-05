@@ -40,6 +40,15 @@ Turn any folder of files into a navigable knowledge graph with community detecti
 /graphify query "<question>" --budget 1500            # cap answer at N tokens
 /graphify path "AuthModule" "Database"                # shortest path between two concepts
 /graphify explain "SwinTransformer"                   # plain-language explanation of a node
+
+# Multi-project workspace — many repos in one persistent graph
+/graphify workspace status                            # projects, links, cross-repo edges
+/graphify workspace link "app::ApiClient" "api::GraphqlHandler"   # declare a cross-repo dependency
+/graphify workspace link "app::X" "api::Y" --relation calls --evidence "mobile calls the action"
+/graphify workspace unlink "app::X" "api::Y"          # remove a declared link
+/graphify workspace list [--declared|--inferred]      # show recorded links
+/graphify workspace infer [--repos a,b] [--apply]     # propose links from label agreement
+/graphify workspace sync [--declared-only]            # re-apply links to the global graph
 ```
 
 ## What graphify is for
@@ -70,7 +79,7 @@ PYTHON=""
 GRAPHIFY_BIN=$(which graphify 2>/dev/null)
 # 1. uv tool installs — most reliable on modern Mac/Linux
 if [ -z "$PYTHON" ] && command -v uv >/dev/null 2>&1; then
-    _UV_PY=$(uv tool run --from graphifyy python -c "import sys; print(sys.executable)" 2>/dev/null)
+    _UV_PY=$(uv tool run --from graphifyy-workspace python -c "import sys; print(sys.executable)" 2>/dev/null)
     if [ -n "$_UV_PY" ]; then PYTHON="$_UV_PY"; fi
 fi
 # 2. Read shebang from graphify binary (pipx and direct pip installs)
@@ -83,15 +92,14 @@ if [ -z "$PYTHON" ] && [ -n "$GRAPHIFY_BIN" ]; then
 fi
 # 3. Fall back to python3
 if [ -z "$PYTHON" ]; then PYTHON="python3"; fi
+# NO auto-install from PyPI. This is the workspace fork, installed from a local checkout;
+# `uv tool install graphifyy` would silently replace it with upstream and take
+# `graphify workspace` with it. Fail loudly instead of self-healing into the wrong build.
 if ! "$PYTHON" -c "import graphify" 2>/dev/null; then
-    if command -v uv >/dev/null 2>&1; then
-        uv tool install --upgrade graphifyy -q 2>&1 | tail -3
-        _UV_PY=$(uv tool run --from graphifyy python -c "import sys; print(sys.executable)" 2>/dev/null)
-        if [ -n "$_UV_PY" ]; then PYTHON="$_UV_PY"; fi
-    else
-        "$PYTHON" -m pip install graphifyy -q 2>/dev/null \
-          || "$PYTHON" -m pip install graphifyy -q --break-system-packages 2>&1 | tail -3
-    fi
+    echo "graphify (workspace fork) is not importable." >&2
+    echo "Reinstall from the local checkout — do NOT 'uv tool install graphifyy':" >&2
+    echo "    uv tool install --force <path-to-graphify-fork>" >&2
+    exit 1
 fi
 # Write interpreter path for all subsequent steps (persists across invocations)
 mkdir -p graphify-out
@@ -674,6 +682,20 @@ graphify query "<question>"
 ```
 
 Before traversal, expand the question against the graph's own vocabulary so a wording mismatch does not collapse the answer to noise. If the `graphify query` CLI is unavailable, fall back to an inline NetworkX traversal of `graphify-out/graph.json`. Answer using only what the graph output contains, and quote `source_location` when citing a specific fact. For that vocab-expansion step, the BFS/DFS traversal modes, the `--budget` cap, the NetworkX fallback, `save-result` feedback, and the `/graphify path` and `/graphify explain` flows, see `references/query.md`.
+
+---
+
+## For /graphify workspace — many repos, one graph
+
+When the user is working across several repositories that depend on each other and asks to search across them, or asks what in repo B breaks if repo A changes, use the workspace. It keeps every project in one persistent graph at `~/.graphify/global-graph.json` and adds the cross-repo edges that per-repo extraction cannot see.
+
+```bash
+graphify workspace status                     # what is in the workspace right now
+graphify query "<question>" --graph ~/.graphify/global-graph.json
+graphify affected "<node>" --graph ~/.graphify/global-graph.json --depth 3
+```
+
+Build each repo normally, register it with `graphify global add <repo>/graphify-out/graph.json --as <tag>`, then declare the links between them. A declared link is an asserted fact (`confidence: EXTRACTED`); an inferred one is a heuristic proposal (`confidence: INFERRED`) that carries its evidence. Never present an inferred cross-repo edge as established — say which class it is. Full flow, link syntax, inference heuristics and their limits: `references/workspace.md`.
 
 ---
 

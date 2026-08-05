@@ -1905,7 +1905,7 @@ def _build_server(graph_path: str):
 
         try:
             from importlib.metadata import version as _pkg_version
-            _version = _pkg_version("graphifyy")
+            _version = _pkg_version("graphifyy-workspace")
         except Exception:
             _version = "0"
         server = Server(
