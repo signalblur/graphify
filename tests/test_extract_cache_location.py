@@ -139,3 +139,32 @@ def test_cache_keys_stay_relative_for_out_of_cwd_corpus(tmp_path, monkeypatch):
     # ...not on the absolute path (which the CWD-anchor one-liner would produce).
     abs_rel = str((corpus / "a.py").resolve()).lower()
     assert key != _key_with(abs_rel)
+
+
+def test_incremental_detect_honours_cache_root(tmp_path, monkeypatch):
+    """The #1774 guards above all exercise a COLD scan, where cli.py takes the
+    full-detect branch and passes cache_root. The incremental branch had no
+    cache_root parameter at all, so detect() pinned the process-wide stat-index
+    (#1747, first caller wins) to the scanned tree — making --out work on the
+    first run and silently leak on every run after it, which is the one a
+    read-only corpus is most likely to see."""
+    import graphify.detect as det
+
+    _reset_stat_index()
+    corpus = _make_corpus(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    manifest = out / "manifest.json"
+    det.detect_incremental(corpus, manifest_path=str(manifest), cache_root=out)
+    cache._flush_stat_index()
+
+    assert not (corpus / "graphify-out").exists(), (
+        "incremental detect leaked the stat-index into the scanned tree"
+    )
+    assert (out / "graphify-out" / "cache" / "stat-index.json").exists(), (
+        "stat-index should follow the explicit cache_root"
+    )

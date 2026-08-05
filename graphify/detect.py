@@ -1807,6 +1807,7 @@ def detect_incremental(
     google_workspace: bool | None = None,
     kind: str = "semantic",
     extra_excludes: list[str] | None = None,
+    cache_root: Path | None = None,
     gitignore: bool = True,
 ) -> dict:
     """Like detect(), but returns only new or modified files since the last run.
@@ -1831,11 +1832,19 @@ def detect_incremental(
     runs. ``None`` (default) does not follow symlinked directories; callers must
     opt in explicitly, and resolved targets outside the scan root are skipped.
     """
+    # ``cache_root`` MUST be forwarded. detect() pins the process-wide
+    # stat-index location on its first call (#1747, first caller wins), so
+    # dropping it here made the incremental path pin it to ``root`` — the
+    # scanned tree — and every later call that *did* pass --out was too late.
+    # The effect was that --out worked on a cold run and was silently ignored on
+    # every warm one, leaving graphify-out/cache/stat-index.json inside a corpus
+    # the caller had explicitly asked to keep clean.
     full = detect(
         root,
         follow_symlinks=follow_symlinks,
         google_workspace=google_workspace,
         extra_excludes=extra_excludes,
+        cache_root=cache_root,
         gitignore=gitignore,
     )
     # Pass ``root`` so a manifest written with relative keys (post-#777) is

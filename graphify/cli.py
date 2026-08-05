@@ -2861,6 +2861,7 @@ def dispatch_command(cmd: str) -> None:
                 manifest_path=str(manifest_path),
                 google_workspace=google_workspace or None,
                 extra_excludes=_effective_excludes or None,
+                cache_root=out_root,
                 gitignore=_effective_gitignore,
             )
             files_by_type = detection.get("files", {})
