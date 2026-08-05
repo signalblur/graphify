@@ -36,7 +36,7 @@ _USAGE = """Usage: graphify workspace <command>
   path                            print the workspace manifest path
 
 Endpoints are 'repo::node', where node is a node id, a repo-local id, or a label:
-  graphify workspace link 'PhenomApp::api_client' 'phenom-backend::graphql_handler'
+  graphify workspace link 'mobile::ApiClient' 'api::GraphqlHandler'
 """
 
 
@@ -49,7 +49,7 @@ def _split_endpoint(spec: str) -> "tuple[str, str]":
     """Split ``repo::node``. Splits on the first ``::`` so node ids may contain more."""
     if "::" not in spec:
         raise WorkspaceError(
-            f"endpoint {spec!r} must be 'repo::node' (e.g. 'PhenomApp::api_client')"
+            f"endpoint {spec!r} must be 'repo::node' (e.g. 'mobile::ApiClient')"
         )
     repo, node = spec.split("::", 1)
     if not repo or not node:
