@@ -79,8 +79,10 @@ def _file_hash(path: Path) -> str:
 def global_add(source_path: Path, repo_tag: str) -> dict:
     """Add or update a project graph in the global graph.
 
-    Returns a summary dict with keys: repo_tag, nodes_added, nodes_removed, skipped.
-    Skipped=True means the source graph hasn't changed since last add.
+    Returns a summary dict with keys: repo_tag, nodes_added, nodes_removed, skipped,
+    links_applied, links_pending. Skipped=True means the source graph hasn't changed
+    since last add, in which case nothing was pruned and existing cross-repo links are
+    still intact — run ``graphify workspace sync`` to apply links declared since.
     """
     from graphify.build import prefix_graph_for_global, prune_repo_from_graph
 
@@ -100,7 +102,14 @@ def global_add(source_path: Path, repo_tag: str) -> dict:
             file=sys.stderr,
         )
     if existing.get("source_hash") == src_hash:
-        return {"repo_tag": repo_tag, "nodes_added": 0, "nodes_removed": 0, "skipped": True}
+        return {
+            "repo_tag": repo_tag,
+            "nodes_added": 0,
+            "nodes_removed": 0,
+            "skipped": True,
+            "links_applied": 0,
+            "links_pending": 0,
+        }
 
     # Load source graph
     from graphify.security import check_graph_file_size_cap
@@ -144,6 +153,15 @@ def global_add(source_path: Path, repo_tag: str) -> dict:
             G.add_edge(u, v, **data)
 
     added = prefixed.number_of_nodes() - len(remap)
+
+    # prune_repo_from_graph above used Graph.remove_nodes_from, which drops the repo's
+    # nodes AND every edge incident to them — including cross-repo links. Re-apply them
+    # from the workspace manifest before saving, or every re-add silently severs this
+    # repo from the rest of the workspace.
+    from graphify.workspace import apply_links
+
+    link_result = apply_links(G)
+
     _save_global_graph(G)
 
     manifest["repos"][repo_tag] = {
@@ -155,12 +173,25 @@ def global_add(source_path: Path, repo_tag: str) -> dict:
     }
     _save_manifest(manifest)
 
-    return {"repo_tag": repo_tag, "nodes_added": added, "nodes_removed": removed, "skipped": False}
+    return {
+        "repo_tag": repo_tag,
+        "nodes_added": added,
+        "nodes_removed": removed,
+        "skipped": False,
+        "links_applied": link_result["applied"],
+        "links_pending": len(link_result["pending"]),
+    }
 
 
 def global_remove(repo_tag: str) -> int:
-    """Remove all nodes for repo_tag from the global graph. Returns count removed."""
+    """Remove all nodes for repo_tag from the global graph. Returns count removed.
+
+    Cross-repo links touching this repo are dropped from the workspace manifest too:
+    keeping them would leave the manifest asserting dependencies on a graph that is no
+    longer part of the workspace, and every later sync would report them as pending.
+    """
     from graphify.build import prune_repo_from_graph
+    from graphify.workspace import workspace_drop_repo
 
     manifest = _load_manifest()
     if repo_tag not in manifest["repos"]:
@@ -169,6 +200,8 @@ def global_remove(repo_tag: str) -> int:
     G = _load_global_graph()
     removed = prune_repo_from_graph(G, repo_tag)
     _save_global_graph(G)
+
+    workspace_drop_repo(repo_tag)
 
     del manifest["repos"][repo_tag]
     _save_manifest(manifest)
@@ -182,3 +215,25 @@ def global_list() -> dict:
 
 def global_path() -> Path:
     return _GLOBAL_GRAPH
+
+
+def global_sync_links(*, declared_only: bool = False) -> dict:
+    """Re-apply every workspace link to the saved global graph.
+
+    ``global add`` already does this for the repo it touches, so this is for the other
+    direction: links declared after the repos were added, and links whose second
+    endpoint only just appeared. Safe to run repeatedly — applying a link is idempotent.
+
+    Returns the :func:`graphify.workspace.apply_links` result dict.
+    """
+    from graphify.workspace import apply_links
+
+    G = _load_global_graph()
+    result = apply_links(G, declared_only=declared_only)
+    _save_global_graph(G)
+    return result
+
+
+def global_load_graph() -> nx.Graph:
+    """The global graph, for read-only callers such as link inference."""
+    return _load_global_graph()

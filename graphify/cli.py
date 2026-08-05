@@ -2568,8 +2568,12 @@ def dispatch_command(cmd: str) -> None:
                 if result["skipped"]:
                     print(f"'{tag}' unchanged since last add - global graph not modified.")
                 else:
+                    links = ""
+                    if result.get("links_applied") or result.get("links_pending"):
+                        links = (f" Cross-repo links: {result.get('links_applied', 0)} applied"
+                                 f", {result.get('links_pending', 0)} pending.")
                     print(f"Added '{tag}' to global graph: +{result['nodes_added']} nodes, "
-                          f"-{result['nodes_removed']} pruned. Global: {_global_path()}")
+                          f"-{result['nodes_removed']} pruned.{links} Global: {_global_path()}")
             except Exception as exc:
                 print(f"error: {exc}", file=sys.stderr); sys.exit(1)
         elif subcmd == "remove":
@@ -2593,6 +2597,10 @@ def dispatch_command(cmd: str) -> None:
             print(_global_path())
         else:
             print("Usage: graphify global [add|remove|list|path]", file=sys.stderr); sys.exit(1)
+
+    elif cmd == "workspace":
+        from graphify.workspace_cli import run_cli as _workspace_cli
+        sys.exit(_workspace_cli(sys.argv[2:]))
 
     elif cmd == "extract":
         # Headless full-pipeline extraction for CI / scripts (#698).
