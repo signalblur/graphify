@@ -59,10 +59,27 @@ _GENERIC_LABELS = frozenset({
     "test", "tests", "run", "start", "stop", "get", "set", "list", "create", "update",
     "delete", "read", "write", "parse", "format", "build", "make", "new", "default",
     "error", "errors", "logger", "log", "data", "value", "result", "response", "request",
+    # Filenames every repo has. These reach the label matcher as node labels and clear
+    # the length and dot-shape guards, so `package.json` in two repos used to score 0.85
+    # as a "shared namespaced identifier" — a dependency invented out of scaffolding.
+    "package.json", "package-lock.json", "tsconfig.json", "pyproject.toml", "setup.py",
+    "setup.cfg", "requirements.txt", "cargo.toml", "go.mod", "gemfile", "composer.json",
+    "dockerfile", "docker-compose.yml", "docker-compose.yaml", "makefile", "readme.md",
+    "license", "changelog.md", "index.js", "index.ts", "index.tsx", "main.py",
+    "__init__.py", "conftest.py", "constants", "exceptions", "middleware",
 })
 
 #: A label shorter than this carries too little signal to link repos on.
 _MIN_INFER_LABEL_LEN = 6
+
+
+def is_generic_label(label: str) -> bool:
+    """Whether a name is too common to carry meaning across a repo boundary.
+
+    Public because :mod:`graphify.workspace_signals` needs the same judgement about a
+    package name or a GraphQL operation name, and two copies of this list would drift.
+    """
+    return str(label).casefold() in _GENERIC_LABELS
 
 
 class WorkspaceError(RuntimeError):
@@ -366,7 +383,7 @@ def _inferable_label(label: str) -> bool:
     """Whether a label carries enough signal to link two repos on."""
     if not label or len(label) < _MIN_INFER_LABEL_LEN:
         return False
-    return label.casefold() not in _GENERIC_LABELS
+    return not is_generic_label(label)
 
 
 def _score_for(label: str) -> "tuple[float, str]":
@@ -383,24 +400,12 @@ def _score_for(label: str) -> "tuple[float, str]":
     return _SCORE_REASONABLE, f"identical symbol name {label!r} in both repos"
 
 
-def infer_links(
-    G: nx.Graph,
-    *,
-    repos: "list[str] | None" = None,
-    relation: str = DEFAULT_RELATION,
-    max_fanout: int = 4,
-) -> list:
-    """Propose cross-repo links from label agreement between first-party nodes.
+def _label_proposals(G: nx.Graph, repos, relation: str, max_fanout: int) -> list:
+    """Propose links from label agreement between first-party nodes.
 
     Only nodes with a ``source_file`` are considered: nodes without one are external
     libraries, which ``global_add`` already deduplicates into shared nodes, so matching
     on them would re-link what is linked and drown the real signal.
-
-    ``max_fanout`` caps how many repos a single label may join. A label appearing in a
-    dozen repos is a naming convention, not a dependency, and linking it would connect
-    everything to everything.
-
-    Proposals are returned, not saved. The caller decides what to record.
     """
     by_label: dict = {}
     for node, data in G.nodes(data=True):
@@ -413,26 +418,288 @@ def infer_links(
         by_label.setdefault(label, {}).setdefault(repo, node)
 
     proposals: list = []
-    for label, repo_nodes in by_label.items():
+    for label, repo_nodes in sorted(by_label.items()):
         if len(repo_nodes) < 2 or len(repo_nodes) > max_fanout:
             continue
         score, evidence = _score_for(label)
-        ordered = sorted(repo_nodes.items())
         # One link per distinct repo pair, direction fixed by sort order so repeated
         # runs propose the identical set rather than mirror images of it.
-        for i, (src_repo, src_node) in enumerate(ordered):
-            for tgt_repo, tgt_node in ordered[i + 1:]:
-                proposals.append({
-                    "source_repo": src_repo,
-                    "source": G.nodes[src_node].get("local_id", src_node),
-                    "target_repo": tgt_repo,
-                    "target": G.nodes[tgt_node].get("local_id", tgt_node),
-                    "relation": relation,
-                    "provenance": INFERRED,
-                    "confidence_score": score,
-                    "evidence": evidence,
-                })
-    proposals.sort(key=lambda p: (-p["confidence_score"], p["source_repo"], p["target_repo"]))
+        for src, tgt in _repo_pairs(sorted(repo_nodes.items())):
+            proposals.append(_proposal(
+                src[0], G.nodes[src[1]].get("local_id", src[1]),
+                tgt[0], G.nodes[tgt[1]].get("local_id", tgt[1]),
+                relation, score, evidence,
+            ))
+    return proposals
+
+
+def _repo_pairs(ordered: list) -> list:
+    """Every distinct pair from a repo-sorted list, lower repo first."""
+    return [(ordered[i], other) for i in range(len(ordered)) for other in ordered[i + 1:]]
+
+
+def _proposal(src_repo, src, tgt_repo, tgt, relation, score, evidence) -> dict:
+    return {
+        "source_repo": src_repo,
+        "source": src,
+        "target_repo": tgt_repo,
+        "target": tgt,
+        "relation": relation,
+        "provenance": INFERRED,
+        "confidence_score": score,
+        "evidence": evidence,
+    }
+
+
+def infer_links(
+    G: nx.Graph,
+    *,
+    repos: "list[str] | None" = None,
+    relation: str = DEFAULT_RELATION,
+    max_fanout: int = 4,
+    repo_roots: "dict | None" = None,
+    scan_source: bool = False,
+) -> list:
+    """Propose cross-repo links from label agreement and from shared on-disk evidence.
+
+    Label agreement matches *names*, which is weak on its own: it cannot see an HTTP call
+    whose URL is assembled at runtime and it will match two unrelated classes that happen
+    to share a name. ``repo_roots`` (``{repo_tag: checkout_path}``, from
+    :func:`repo_roots_from_manifest`) turns on the evidence signals, which key on a token
+    a human can go and grep for — a declared package dependency, a shared route literal,
+    a shared environment variable, a shared GraphQL operation. Without it no file is read
+    and only label agreement runs, so a caller that has no checkouts is unaffected.
+
+    ``scan_source`` gates the expensive half. Manifests are cheap and are always read when
+    roots are given; reading every source file for literals is opt-in.
+
+    ``max_fanout`` caps how many repos a single token may join. A name appearing in a
+    dozen repos is a convention, not a dependency, and linking it would connect
+    everything to everything.
+
+    Proposals are returned, not saved. The caller decides what to record.
+    """
+    proposals = _label_proposals(G, repos, relation, max_fanout)
+    if repo_roots:
+        proposals += _evidence_proposals(
+            G, repos=repos, relation=relation, max_fanout=max_fanout,
+            repo_roots=repo_roots, scan_source=scan_source,
+        )
+    merged = _merge_proposals(proposals)
+    merged.sort(key=lambda p: (
+        -p["confidence_score"], p["source_repo"], p["target_repo"], p["source"], p["target"]
+    ))
+    return merged
+
+
+def _merge_proposals(proposals: list) -> list:
+    """Collapse proposals that would write the same manifest link into one.
+
+    Two signals agreeing about the same pair of nodes is the best case, not a duplicate:
+    :func:`workspace_link` keys on those five fields, so leaving them separate would have
+    the last one silently overwrite the rest. The merged link keeps the strongest score
+    and reports every piece of evidence behind it.
+    """
+    grouped: dict = {}
+    for proposal in proposals:
+        grouped.setdefault(_link_identity(proposal), []).append(proposal)
+
+    merged: list = []
+    for group in grouped.values():
+        # Strongest first, so the score is the best evidence's and the reader sees that
+        # evidence first. Taken explicitly rather than from arrival order: label matches
+        # are generated before the file signals, so the weakest would otherwise lead.
+        group.sort(key=lambda p: (-p["confidence_score"], p["evidence"]))
+        best = dict(group[0])
+        best["confidence_score"] = max(p["confidence_score"] for p in group)
+        if len(group) > 1:
+            parts = [p["evidence"] for p in group[:3]]
+            extra = "" if len(group) <= 3 else f" (+{len(group) - 3} more)"
+            best["evidence"] = "; ".join(parts) + extra
+        merged.append(best)
+    return merged
+
+
+# ── evidence signals: tokens two repos actually share on disk ─────────────────
+
+def repo_roots_from_manifest(repos: "list[str] | None" = None) -> dict:
+    """Map each registered repo tag to its checkout root.
+
+    The global manifest records ``source_path`` — the path to each repo's
+    ``graphify-out/graph.json`` — so the checkout is that file's grandparent. A repo whose
+    checkout has moved or been deleted is left out rather than reported: inference is
+    best-effort, and a missing tree only costs recall.
+    """
+    from graphify.global_graph import global_list
+    from graphify.paths import GRAPHIFY_OUT_NAME
+
+    roots: dict = {}
+    for tag, info in global_list().items():
+        if repos and tag not in repos:
+            continue
+        source_path = info.get("source_path")
+        if not source_path:
+            continue
+        graph_file = Path(source_path)
+        parent = graph_file.parent
+        root = parent.parent if parent.name == GRAPHIFY_OUT_NAME else parent
+        if root.is_dir():
+            roots[tag] = root
+    return roots
+
+
+def _normalize_rel(path: str) -> str:
+    """Repo-relative path in the one spelling both sides can compare.
+
+    Only a leading ``./`` comes off — ``lstrip("./")`` would eat the dot of a real
+    ``.env``/``.config`` path and stop it matching the scanner's spelling.
+    """
+    cleaned = str(path).replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def _repo_file_index(G: nx.Graph, repos) -> dict:
+    """``{repo: {relative_source_file: repo-local node id}}``, one node per file.
+
+    A file holds many symbols and a shared token belongs to the file, not to any one of
+    them, so the pick must be deterministic: a node whose label names the file wins,
+    otherwise the lowest node id. Repeated runs then propose the identical endpoints.
+    Values are repo-local ids because that is the spelling the manifest stores.
+    """
+    buckets: dict = {}
+    for node, data in G.nodes(data=True):
+        repo = data.get("repo")
+        source_file = data.get("source_file")
+        if not repo or not source_file:
+            continue
+        if repos and repo not in repos:
+            continue
+        buckets.setdefault(repo, {}).setdefault(_normalize_rel(source_file), []).append(node)
+
+    index: dict = {}
+    for repo, files in buckets.items():
+        index[repo] = {rel: _representative(G, rel, nodes) for rel, nodes in files.items()}
+    return index
+
+
+def _representative(G: nx.Graph, rel: str, nodes: list) -> str:
+    name = rel.rsplit("/", 1)[-1].casefold()
+    stem = name.rsplit(".", 1)[0]
+    chosen = min(nodes, key=lambda n: (
+        0 if str(G.nodes[n].get("label", "")).casefold() in (name, stem) else 1, str(n)
+    ))
+    return G.nodes[chosen].get("local_id", chosen)
+
+
+def _anchor_node(files: dict, rel: str) -> "str | None":
+    """The repo-local node id a token found in ``rel`` should hang off.
+
+    Exact file first. Failing that — a ``package.json`` the extractor never indexed, say —
+    the shallowest node under the same directory, because a package-level fact is still
+    true of the package. ``None`` when the repo has no node anywhere near it, in which
+    case the proposal is dropped: an endpoint that cannot resolve would sit pending for
+    ever and tell the reader nothing.
+    """
+    if rel in files:
+        return files[rel]
+    prefix = rel.rsplit("/", 1)[0] + "/" if "/" in rel else ""
+    candidates = [r for r in files if r.startswith(prefix)]
+    if not candidates:
+        return None
+    return files[min(candidates, key=lambda r: (r.count("/"), len(r), r))]
+
+
+def _evidence_score(kind: str, token: str) -> "tuple[float, str]":
+    """Rubric score and description for one shared token.
+
+    A route literal is a named cross-boundary reference: both repos spell the same
+    endpoint. A GraphQL operation is a strong functional alignment. An environment
+    variable is strong when it is specific enough to name a system
+    (``SEARCH_SERVICE_API_KEY``) and only reasonable at two components (``REDIS_URL``),
+    which plenty of unrelated services also set.
+    """
+    if kind == "route":
+        return _SCORE_NAMED_REFERENCE, f"shared route literal {token!r}"
+    if kind == "graphql":
+        return _SCORE_STRONG, f"shared GraphQL operation {token!r}"
+    score = _SCORE_STRONG if token.count("_") >= 2 else _SCORE_REASONABLE
+    return score, f"shared environment variable {token!r}"
+
+
+def _evidence_proposals(
+    G: nx.Graph, *, repos, relation: str, max_fanout: int, repo_roots: dict, scan_source: bool
+) -> list:
+    """Read each repo's checkout and propose links from what two of them share."""
+    from graphify.workspace_signals import collect_repo_evidence
+
+    index = _repo_file_index(G, repos)
+    evidence: dict = {}
+    for repo, root in sorted(repo_roots.items()):
+        if (repos and repo not in repos) or repo not in index:
+            continue  # a repo with no nodes in the graph has nothing to anchor a link to
+        others = [other for tag, other in repo_roots.items() if tag != repo]
+        try:
+            evidence[repo] = collect_repo_evidence(
+                Path(root), scan_source=scan_source, exclude_roots=others
+            )
+        except OSError as exc:
+            print(f"[graphify workspace] could not scan {repo} at {root}: {exc}", file=sys.stderr)
+
+    return (_dependency_proposals(index, evidence, relation)
+            + _shared_token_proposals(index, evidence, relation, max_fanout))
+
+
+def _dependency_proposals(index: dict, evidence: dict, relation: str) -> list:
+    """One repo declaring a dependency on another's published package.
+
+    The only directional signal here, and the strongest: the dependent repo *names* the
+    other's package in its own manifest, so the link is a declared reference rather than
+    a coincidence. Ordered pairs, since depending is not symmetric.
+    """
+    proposals: list = []
+    for dependent, dep_data in sorted(evidence.items()):
+        for provider, prov_data in sorted(evidence.items()):
+            if dependent == provider:
+                continue
+            shared = sorted(set(dep_data["dependencies"]) & set(prov_data["packages"]))
+            for name in shared:
+                dep_file = dep_data["dependencies"][name]
+                pub_file = prov_data["packages"][name]
+                src = _anchor_node(index[dependent], dep_file)
+                tgt = _anchor_node(index[provider], pub_file)
+                if src is None or tgt is None:
+                    continue
+                proposals.append(_proposal(
+                    dependent, src, provider, tgt, relation, _SCORE_NAMED_REFERENCE,
+                    f"{dependent} declares a dependency on package {name!r} in {dep_file}; "
+                    f"{provider} publishes it in {pub_file}",
+                ))
+    return proposals
+
+
+def _shared_token_proposals(index: dict, evidence: dict, relation: str, max_fanout: int) -> list:
+    """Route literals, environment variables and GraphQL operations seen in two repos."""
+    proposals: list = []
+    for kind in ("route", "env", "graphql"):
+        by_token: dict = {}
+        for repo, data in sorted(evidence.items()):
+            for token, rel in data["tokens"].get(kind, {}).items():
+                by_token.setdefault(token, {})[repo] = rel
+        for token, repo_files in sorted(by_token.items()):
+            if not 2 <= len(repo_files) <= max_fanout:
+                continue
+            score, described = _evidence_score(kind, token)
+            for (src_repo, src_rel), (tgt_repo, tgt_rel) in _repo_pairs(sorted(repo_files.items())):
+                src = _anchor_node(index[src_repo], src_rel)
+                tgt = _anchor_node(index[tgt_repo], tgt_rel)
+                if src is None or tgt is None:
+                    continue
+                proposals.append(_proposal(
+                    src_repo, src, tgt_repo, tgt, relation, score,
+                    f"{described} — {src_repo} {src_rel}, {tgt_repo} {tgt_rel}",
+                ))
     return proposals
 
 

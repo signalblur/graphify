@@ -423,6 +423,407 @@ def test_infer_is_stable_across_runs():
     assert infer_links(G) == infer_links(G)
 
 
+def test_infer_skips_ubiquitous_filenames_as_labels():
+    """Every repo has a package.json. It clears the length guard and the dotted-name
+    guard, so without a filename guard scaffolding scored 0.85 as a shared namespace."""
+    G = _infer_graph([
+        ("repoA", "a1", "package.json"), ("repoB", "b1", "package.json"),
+        ("repoA", "a2", "pyproject.toml"), ("repoB", "b2", "pyproject.toml"),
+        ("repoA", "a3", "Dockerfile"), ("repoB", "b3", "Dockerfile"),
+    ])
+    assert infer_links(G) == []
+
+
+def test_infer_reads_nothing_without_repo_roots(tmp_path):
+    """The evidence signals are the only thing that touches a filesystem, and they are
+    reachable only through repo_roots. A caller with no checkouts keeps the old behaviour."""
+    G = _infer_graph([("repoA", "a1", "SessionValidator"), ("repoB", "b1", "SessionValidator")])
+    with patch("graphify.workspace_signals.collect_repo_evidence") as scan:
+        assert len(infer_links(G)) == 1
+    assert scan.call_count == 0
+
+
+# ── inference from concrete shared evidence ──────────────────────────────────
+
+def _checkout(tmp_path, name, files):
+    """Write a fake repo checkout. `files` maps repo-relative path -> contents."""
+    root = tmp_path / name
+    for rel, body in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+    return root
+
+
+def _evidence_graph(*repo_files):
+    """A global graph with one node per file, mirroring what extraction produces.
+
+    Each entry is `(repo_tag, [repo-relative source files])`.
+    """
+    nodes = []
+    for repo, files in repo_files:
+        for i, rel in enumerate(files):
+            nodes.append({
+                "id": f"{repo}::n{i}", "label": rel.rsplit("/", 1)[-1], "repo": repo,
+                "local_id": f"n{i}", "source_file": rel, "file_type": "code",
+            })
+    return _make_graph(nodes)
+
+
+def _by_evidence(proposals, needle):
+    return [p for p in proposals if needle in p["evidence"]]
+
+
+def test_infer_links_declared_package_dependency(tmp_path):
+    """The strongest signal available: one repo names the other's published package in
+    its own manifest. That is a declared reference, not a name coincidence."""
+    api = _checkout(tmp_path, "api", {
+        "package.json": '{"name": "@acme/api-core", "version": "2.1.0"}',
+    })
+    web = _checkout(tmp_path, "web", {
+        "package.json": '{"name": "@acme/web", "dependencies": {"@acme/api-core": "2.1.0"}}',
+    })
+    G = _evidence_graph(("api", ["package.json"]), ("web", ["package.json"]))
+
+    proposals = infer_links(G, repo_roots={"api": api, "web": web})
+    assert len(proposals) == 1
+    assert proposals[0]["source_repo"] == "web", "the dependent repo is the source"
+    assert proposals[0]["target_repo"] == "api"
+    assert proposals[0]["confidence_score"] == 0.95
+    assert proposals[0]["provenance"] == INFERRED
+    assert "@acme/api-core" in proposals[0]["evidence"]
+    assert "package.json" in proposals[0]["evidence"], "evidence must name where it was seen"
+
+
+def test_infer_reads_dependencies_from_pyproject_and_go_mod(tmp_path):
+    svc = _checkout(tmp_path, "svc", {"go.mod": "module github.com/acme/ledger-svc\n"})
+    tool = _checkout(tmp_path, "tool", {
+        "go.mod": "module github.com/acme/opstool\n\nrequire (\n"
+                  "\tgithub.com/acme/ledger-svc v1.4.0\n)\n",
+    })
+    G = _evidence_graph(("svc", ["go.mod"]), ("tool", ["go.mod"]))
+
+    proposals = infer_links(G, repo_roots={"svc": svc, "tool": tool})
+    assert [p["source_repo"] for p in proposals] == ["tool"]
+    assert proposals[0]["target_repo"] == "svc"
+
+
+def test_infer_ignores_a_generic_package_name(tmp_path):
+    """A repo whose package is called `client` matching another repo's `client`
+    dependency is as likely to be the public package of that name."""
+    a = _checkout(tmp_path, "a", {"package.json": '{"name": "client"}'})
+    b = _checkout(tmp_path, "b", {"package.json": '{"name": "b", "dependencies": {"client": "1"}}'})
+    G = _evidence_graph(("a", ["package.json"]), ("b", ["package.json"]))
+
+    assert infer_links(G, repo_roots={"a": a, "b": b}) == []
+
+
+def test_infer_matches_a_shared_route_literal(tmp_path):
+    """The case label matching cannot reach: the client assembles the URL at runtime and
+    the two sides name their handlers differently."""
+    api = _checkout(tmp_path, "api", {
+        "src/routes.py": 'app.add_url_rule("/v1/enrollment/status", view_func=StatusView)\n',
+    })
+    web = _checkout(tmp_path, "web", {
+        "src/net.ts": 'const r = await fetch(`${base}/v1/enrollment/status`);\n',
+    })
+    G = _evidence_graph(("api", ["src/routes.py"]), ("web", ["src/net.ts"]))
+
+    proposals = infer_links(G, repo_roots={"api": api, "web": web}, scan_source=True)
+    hits = _by_evidence(proposals, "/v1/enrollment/status")
+    assert len(hits) == 1
+    assert hits[0]["confidence_score"] == 0.95
+    assert hits[0]["source"] == "n0" and hits[0]["target"] == "n0"
+    assert "src/routes.py" in hits[0]["evidence"] and "src/net.ts" in hits[0]["evidence"]
+
+
+def test_infer_normalizes_route_parameters_across_frameworks(tmp_path):
+    """`:id`, `{id}` and `<int:id>` are the same hole in the same route."""
+    api = _checkout(tmp_path, "api", {"h.py": '@app.get("/v2/accounts/<int:account_id>")\n'})
+    web = _checkout(tmp_path, "web", {"c.ts": 'get("/v2/accounts/:accountId")\n'})
+    G = _evidence_graph(("api", ["h.py"]), ("web", ["c.ts"]))
+
+    hits = _by_evidence(infer_links(G, repo_roots={"api": api, "web": web}, scan_source=True),
+                        "/v2/accounts/{}")
+    assert len(hits) == 1
+
+
+def test_infer_skips_trivial_and_filesystem_paths(tmp_path):
+    """`/health` in two services is an ops convention; `/usr/bin/env` is not a route."""
+    a = _checkout(tmp_path, "a", {
+        "s.py": 'ROUTES = ["/health", "/api", "/", "/usr/bin/env", "/static/main.css", '
+                '"/api/v1", "/api/v1/health"]\n',
+    })
+    b = _checkout(tmp_path, "b", {
+        "t.py": 'ROUTES = ["/health", "/api", "/", "/usr/bin/env", "/static/main.css", '
+                '"/api/v1", "/api/v1/health"]\n',
+    })
+    G = _evidence_graph(("a", ["s.py"]), ("b", ["t.py"]))
+
+    assert infer_links(G, repo_roots={"a": a, "b": b}, scan_source=True) == []
+
+
+def test_infer_matches_a_shared_environment_variable(tmp_path):
+    api = _checkout(tmp_path, "api", {"cfg.py": 'KEY = os.environ["LEDGER_SERVICE_API_KEY"]\n'})
+    web = _checkout(tmp_path, "web", {"cfg.ts": 'const k = process.env.LEDGER_SERVICE_API_KEY;\n'})
+    G = _evidence_graph(("api", ["cfg.py"]), ("web", ["cfg.ts"]))
+
+    hits = _by_evidence(infer_links(G, repo_roots={"api": api, "web": web}, scan_source=True),
+                        "LEDGER_SERVICE_API_KEY")
+    assert len(hits) == 1
+    assert hits[0]["confidence_score"] == 0.85, "three-part name is specific enough to be strong"
+
+
+def test_infer_scores_a_two_part_environment_variable_lower(tmp_path):
+    """`REDIS_URL` in two repos is worth proposing and is not worth 0.85 — plenty of
+    unrelated services set it."""
+    a = _checkout(tmp_path, "a", {"cfg.py": 'U = os.getenv("REDIS_URL")\n'})
+    b = _checkout(tmp_path, "b", {"cfg.rb": 'u = ENV["REDIS_URL"]\n'})
+    G = _evidence_graph(("a", ["cfg.py"]), ("b", ["cfg.rb"]))
+
+    hits = _by_evidence(infer_links(G, repo_roots={"a": a, "b": b}, scan_source=True), "REDIS_URL")
+    assert len(hits) == 1
+    assert hits[0]["confidence_score"] == 0.75
+
+
+def test_infer_skips_ubiquitous_environment_variables(tmp_path):
+    a = _checkout(tmp_path, "a", {
+        ".env": "PATH=/usr/bin\nHOME=/root\nNODE_ENV=production\nAWS_REGION=us-east-1\n"
+                "LOG_LEVEL=debug\nPORT=8080\n",
+    })
+    b = _checkout(tmp_path, "b", {
+        ".env": "PATH=/usr/bin\nHOME=/root\nNODE_ENV=production\nAWS_REGION=us-east-1\n"
+                "LOG_LEVEL=debug\nPORT=8080\n",
+    })
+    G = _evidence_graph(("a", [".env"]), ("b", [".env"]))
+
+    assert infer_links(G, repo_roots={"a": a, "b": b}, scan_source=True) == []
+
+
+def test_infer_matches_a_shared_graphql_operation(tmp_path):
+    api = _checkout(tmp_path, "api", {
+        "ops.graphql": "query EnrollmentStatusByAccount($id: ID!) { enrollment(id: $id) { s } }\n",
+    })
+    web = _checkout(tmp_path, "web", {
+        "q.ts": "const Q = gql`query EnrollmentStatusByAccount($id: ID!) { enrollment { s } }`;\n",
+    })
+    G = _evidence_graph(("api", ["ops.graphql"]), ("web", ["q.ts"]))
+
+    hits = _by_evidence(infer_links(G, repo_roots={"api": api, "web": web}, scan_source=True),
+                        "EnrollmentStatusByAccount")
+    assert len(hits) == 1
+    assert hits[0]["confidence_score"] == 0.85
+
+
+def test_infer_skips_generic_graphql_operation_names(tmp_path):
+    a = _checkout(tmp_path, "a", {"a.graphql": "query Settings { x }\nmutation Update { y }\n"})
+    b = _checkout(tmp_path, "b", {"b.graphql": "query Settings { x }\nmutation Update { y }\n"})
+    G = _evidence_graph(("a", ["a.graphql"]), ("b", ["b.graphql"]))
+
+    assert infer_links(G, repo_roots={"a": a, "b": b}, scan_source=True) == []
+
+
+def test_manifests_are_read_without_scan_source_but_literals_are_not(tmp_path):
+    """Reading every source file is the expensive half, so it is opt-in. Manifests are a
+    fixed handful of filenames and are always read."""
+    api = _checkout(tmp_path, "api", {
+        "package.json": '{"name": "@acme/api-core"}',
+        "r.py": 'route("/v1/enrollment/status")\n',
+    })
+    web = _checkout(tmp_path, "web", {
+        "package.json": '{"name": "@acme/web", "dependencies": {"@acme/api-core": "1"}}',
+        "c.ts": 'fetch("/v1/enrollment/status")\n',
+    })
+    G = _evidence_graph(("api", ["package.json", "r.py"]), ("web", ["package.json", "c.ts"]))
+    roots = {"api": api, "web": web}
+
+    cheap = infer_links(G, repo_roots=roots)
+    assert len(_by_evidence(cheap, "@acme/api-core")) == 1
+    assert _by_evidence(cheap, "/v1/enrollment/status") == []
+
+    full = infer_links(G, repo_roots=roots, scan_source=True)
+    assert len(_by_evidence(full, "/v1/enrollment/status")) == 1
+
+
+def test_evidence_signals_respect_max_fanout(tmp_path):
+    """A route in every repo is a shared framework convention, not a dependency."""
+    roots = {}
+    for tag in ("a", "b", "c"):
+        roots[tag] = _checkout(tmp_path, tag, {"s.py": 'route("/v1/enrollment/status")\n'})
+    G = _evidence_graph(*[(tag, ["s.py"]) for tag in roots])
+
+    assert len(infer_links(G, repo_roots=roots, scan_source=True, max_fanout=3)) == 3
+    assert infer_links(G, repo_roots=roots, scan_source=True, max_fanout=2) == []
+
+
+def test_evidence_from_a_nested_repo_does_not_link_it_to_its_parent(tmp_path):
+    """In a monorepo one registered repo sits inside another. Walking into it would find
+    every one of its tokens in the outer repo too and link the two on all of them."""
+    outer = _checkout(tmp_path, "outer", {
+        "top.py": "x = 1\n",
+        "packages/inner/s.py": 'route("/v1/enrollment/status")\n',
+    })
+    inner = outer / "packages" / "inner"
+    # The outer repo's own graph covers the nested tree, so a proposal would resolve.
+    G = _evidence_graph(("outer", ["top.py", "packages/inner/s.py"]), ("inner", ["s.py"]))
+
+    assert infer_links(G, repo_roots={"outer": outer, "inner": inner}, scan_source=True) == []
+
+
+def test_evidence_proposal_is_dropped_for_a_repo_absent_from_the_graph(tmp_path):
+    """An endpoint that resolves to nothing would sit pending for ever and tell the
+    reader nothing, so a token in a repo the graph does not cover is not proposed."""
+    a = _checkout(tmp_path, "a", {"s.py": 'route("/v1/enrollment/status")\n'})
+    b = _checkout(tmp_path, "b", {"t.py": 'fetch("/v1/enrollment/status")\n'})
+    # repoB is registered but has no nodes at all in the graph.
+    G = _evidence_graph(("a", ["s.py"]))
+
+    assert infer_links(G, repo_roots={"a": a, "b": b}, scan_source=True) == []
+
+
+def test_evidence_proposal_is_dropped_when_no_node_sits_near_the_token(tmp_path):
+    """The graph covers repoB, but not the subtree the token was found in. Anchoring to
+    an unrelated file elsewhere would put the link on a node that has nothing to do with
+    the evidence."""
+    a = _checkout(tmp_path, "a", {"s.py": 'route("/v1/enrollment/status")\n'})
+    b = _checkout(tmp_path, "b", {"deep/nested/t.py": 'fetch("/v1/enrollment/status")\n'})
+    G = _evidence_graph(("a", ["s.py"]), ("b", ["unrelated/other.py"]))
+
+    assert infer_links(G, repo_roots={"a": a, "b": b}, scan_source=True) == []
+
+
+def test_a_label_match_and_a_route_match_merge_at_the_stronger_score(tmp_path):
+    """Label proposals are generated before the file signals, so a merge that trusted
+    arrival order would report the pair at the label's 0.75."""
+    api = _checkout(tmp_path, "api", {"gateway.py": 'route("/v1/enrollment/status")\n'})
+    web = _checkout(tmp_path, "web", {"gateway.ts": 'fetch("/v1/enrollment/status")\n'})
+    G = _make_graph([
+        {"id": "api::n0", "label": "EnrollmentGateway", "repo": "api", "local_id": "n0",
+         "source_file": "gateway.py", "file_type": "code"},
+        {"id": "web::n0", "label": "EnrollmentGateway", "repo": "web", "local_id": "n0",
+         "source_file": "gateway.ts", "file_type": "code"},
+    ])
+
+    proposals = infer_links(G, repo_roots={"api": api, "web": web}, scan_source=True)
+    assert len(proposals) == 1
+    assert proposals[0]["confidence_score"] == 0.95
+    assert proposals[0]["evidence"].startswith("shared route literal"), (
+        "the strongest evidence leads; the name coincidence is the footnote"
+    )
+    assert "EnrollmentGateway" in proposals[0]["evidence"]
+
+
+def test_evidence_anchors_to_a_nearby_node_when_the_manifest_is_not_indexed(tmp_path):
+    """Extraction does not always emit a node for package.json. A package-level fact is
+    still true of the package, so it anchors to the shallowest node beside it."""
+    api = _checkout(tmp_path, "api", {"package.json": '{"name": "@acme/api-core"}'})
+    web = _checkout(tmp_path, "web", {
+        "package.json": '{"name": "@acme/web", "dependencies": {"@acme/api-core": "1"}}',
+    })
+    G = _evidence_graph(("api", ["src/deep/nested/handler.py", "src/app.py"]),
+                        ("web", ["src/client.ts"]))
+
+    proposals = infer_links(G, repo_roots={"api": api, "web": web})
+    assert len(proposals) == 1
+    assert proposals[0]["target"] == "n1", "src/app.py is shallower than the nested handler"
+
+
+def test_two_signals_about_the_same_pair_merge_into_one_link(tmp_path):
+    """workspace_link keys on the five identity fields, so two proposals with the same
+    endpoints would have the last one silently overwrite the first."""
+    api = _checkout(tmp_path, "api", {
+        "s.py": 'route("/v1/enrollment/status")\nK = os.environ["LEDGER_SERVICE_API_KEY"]\n',
+    })
+    web = _checkout(tmp_path, "web", {
+        "c.ts": 'fetch("/v1/enrollment/status")\nconst k = process.env.LEDGER_SERVICE_API_KEY;\n',
+    })
+    G = _evidence_graph(("api", ["s.py"]), ("web", ["c.ts"]))
+
+    proposals = infer_links(G, repo_roots={"api": api, "web": web}, scan_source=True)
+    assert len(proposals) == 1
+    assert proposals[0]["confidence_score"] == 0.95, "the strongest signal governs the score"
+    assert "/v1/enrollment/status" in proposals[0]["evidence"]
+    assert "LEDGER_SERVICE_API_KEY" in proposals[0]["evidence"], "every signal is reported"
+
+
+def test_evidence_inference_is_stable_across_runs(tmp_path):
+    api = _checkout(tmp_path, "api", {
+        "package.json": '{"name": "@acme/api-core"}',
+        "b.py": 'route("/v1/enrollment/status")\n',
+        "a.py": 'route("/v1/enrollment/status")\nK = os.environ["LEDGER_SERVICE_API_KEY"]\n',
+    })
+    web = _checkout(tmp_path, "web", {
+        "package.json": '{"name": "@acme/web", "dependencies": {"@acme/api-core": "1"}}',
+        "c.ts": 'fetch("/v1/enrollment/status")\nconst k = process.env.LEDGER_SERVICE_API_KEY;\n',
+    })
+    roots = {"api": api, "web": web}
+    G = _evidence_graph(("api", ["package.json", "a.py", "b.py"]),
+                        ("web", ["package.json", "c.ts"]))
+
+    first = infer_links(G, repo_roots=roots, scan_source=True)
+    assert first, "the fixture should produce something to compare"
+    assert first == infer_links(G, repo_roots=roots, scan_source=True)
+
+
+def test_recorded_evidence_proposal_round_trips_through_the_manifest(tmp_path):
+    """The whole point of a proposal is that --apply can record it and sync can resolve
+    it. An endpoint spelled as a prefixed id instead of a local one would go pending."""
+    from graphify.workspace import record_proposals
+
+    with _sandbox(tmp_path):
+        api = _checkout(tmp_path, "api", {"package.json": '{"name": "@acme/api-core"}'})
+        web = _checkout(tmp_path, "web", {
+            "package.json": '{"name": "@acme/web", "dependencies": {"@acme/api-core": "1"}}',
+        })
+        G = _evidence_graph(("api", ["package.json"]), ("web", ["package.json"]))
+
+        proposals = infer_links(G, repo_roots={"api": api, "web": web})
+        assert record_proposals(proposals) == 1
+
+        result = apply_links(G)
+        assert result["applied"] == 1
+        assert result["pending"] == []
+        attrs = G.edges["web::n0", "api::n0"]
+        assert attrs["confidence"] == "INFERRED"
+        assert attrs["link_provenance"] == INFERRED
+        assert attrs["confidence_score"] == 0.95
+        assert "@acme/api-core" in attrs["evidence"]
+
+
+# ── resolving checkout roots from the global manifest ────────────────────────
+
+def test_repo_roots_come_from_the_graphify_out_grandparent(tmp_path):
+    from graphify.global_graph import global_add
+    from graphify.workspace import repo_roots_from_manifest
+
+    with _sandbox(tmp_path):
+        checkout = tmp_path / "somerepo"
+        (checkout / "graphify-out").mkdir(parents=True)
+        graph_file = checkout / "graphify-out" / "graph.json"
+        _graph_to_json(_make_graph([_node("a1", "ApiClient")]), graph_file)
+        global_add(graph_file, "repoA")
+
+        assert repo_roots_from_manifest() == {"repoA": checkout}
+        assert repo_roots_from_manifest(["nobody"]) == {}
+
+
+def test_repo_roots_skip_a_checkout_that_moved(tmp_path):
+    """Inference is best effort: a repo whose tree is gone costs recall, not an error."""
+    from graphify.global_graph import global_add
+    from graphify.workspace import repo_roots_from_manifest
+
+    with _sandbox(tmp_path):
+        checkout = tmp_path / "gone"
+        (checkout / "graphify-out").mkdir(parents=True)
+        graph_file = checkout / "graphify-out" / "graph.json"
+        _graph_to_json(_make_graph([_node("a1", "ApiClient")]), graph_file)
+        global_add(graph_file, "repoA")
+
+        import shutil
+        shutil.rmtree(checkout)
+        assert repo_roots_from_manifest() == {}
+
+
 def test_workspace_is_discoverable_from_main_help(capsys, monkeypatch):
     """A feature absent from `graphify --help` does not exist: nothing — human or agent —
     reading the top-level help would learn that cross-repo links are available at all."""

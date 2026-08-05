@@ -16,6 +16,7 @@ from graphify.workspace import (
     apply_links,
     infer_links,
     record_proposals,
+    repo_roots_from_manifest,
     workspace_link,
     workspace_list,
     workspace_path,
@@ -29,8 +30,10 @@ _USAGE = """Usage: graphify workspace <command>
   unlink <repo::node> <repo::node> [--relation R]
                                   remove declared link(s)
   list [--declared | --inferred]  show recorded links
-  infer [--repos a,b] [--apply] [--relation R] [--max-fanout N]
-                                  propose links from label agreement across repos
+  infer [--repos a,b] [--apply] [--relation R] [--max-fanout N] [--scan-source]
+                                  propose links from shared labels, declared package
+                                  dependencies, and (with --scan-source) shared route,
+                                  env-var and GraphQL-operation literals
   sync [--declared-only]          re-apply links to the global graph
   status                          repos, link counts, and what is unresolved
   path                            print the workspace manifest path
@@ -161,14 +164,31 @@ def _cmd_infer(argv: list) -> int:
     except ValueError:
         return _fail("--max-fanout must be an integer")
 
+    scan_source = "--scan-source" in argv
+    # Checkout roots turn on the evidence signals. Resolving them costs one manifest read;
+    # without them infer falls back to label agreement alone, which is what it used to be.
+    roots = repo_roots_from_manifest(repos)
+    if scan_source and not roots:
+        print(
+            "warning: --scan-source needs the repos' checkouts, and none of the "
+            "registered source paths resolve to a directory on disk. Re-run "
+            "'graphify global add' from the checkout, or drop the flag.",
+            file=sys.stderr,
+        )
+
     proposals = infer_links(
         global_load_graph(),
         repos=repos,
         relation=_opt(argv, "--relation", DEFAULT_RELATION),
         max_fanout=max_fanout,
+        repo_roots=roots,
+        scan_source=scan_source,
     )
     if not proposals:
         print("No cross-repo links inferred. Declare them explicitly if you know they exist.")
+        if not scan_source:
+            print("Add --scan-source to also match shared routes, env vars and GraphQL "
+                  "operations across the repos' checkouts.")
         return 0
 
     for proposal in proposals:

@@ -68,16 +68,39 @@ the answer has to be defensible and a guess is worse than a gap.
 
 ## Inference and its limits
 
-`graphify workspace infer` proposes links where the same label appears in more than one
-repo. It prints proposals and saves nothing; `--apply` records them as INFERRED.
+`graphify workspace infer` proposes links from two kinds of signal. It prints proposals and
+saves nothing; `--apply` records them as INFERRED.
+
+**Name agreement** — the same label in more than one repo. Cheap, and weak: it matches
+names, not behaviour, and will happily match two unrelated classes that share a name.
+
+**Shared evidence** — a token both repos actually contain, read from their checkouts. The
+global manifest records each repo's `source_path`, so the checkout is that file's
+grandparent; a repo whose tree has moved is skipped. Package manifests are read whenever the
+checkouts resolve. `--scan-source` adds the expensive half: reading source files for shared
+literals.
 
 Scoring follows the extraction spec's discrete rubric:
 
-| Score | Signal |
-|---|---|
-| 0.95 | Route-shaped label (contains `/`) matching across repos |
-| 0.85 | Namespaced label (contains `.` or `::`) |
-| 0.75 | Bare identical symbol name |
+| Score | Signal | Needs |
+|---|---|---|
+| 0.95 | One repo declares a dependency on another's published package | manifests |
+| 0.95 | Shared route literal (`/v1/enrollment/status`) | `--scan-source` |
+| 0.95 | Route-shaped label (contains `/`) matching across repos | — |
+| 0.85 | Shared GraphQL operation name (`query GetEnrollment`) | `--scan-source` |
+| 0.85 | Shared environment variable, three parts or more (`LEDGER_SVC_API_KEY`) | `--scan-source` |
+| 0.85 | Namespaced label (contains `.` or `::`) | — |
+| 0.75 | Shared environment variable, two parts (`REDIS_URL`) | `--scan-source` |
+| 0.75 | Bare identical symbol name | — |
+
+Two signals about the same pair of nodes merge into one link at the stronger score, with
+every piece of evidence reported — they are corroboration, not duplicates.
+
+`package.json`, `pyproject.toml`, `go.mod` and `Cargo.toml` are parsed for the name a repo
+publishes and the names it depends on. That is the only directional signal: the dependent
+repo is the link's source. Routes normalize their path parameters, so an Express `:id`, a
+FastAPI `{id}` and a Flask `<int:id>` all match, and a URL assembled at runtime
+(`` `${base}/v1/orders` ``) is caught alongside a plain literal.
 
 What it deliberately does not do:
 
@@ -85,13 +108,28 @@ What it deliberately does not do:
   which `global add` already deduplicates into one shared node. Matching them would re-link
   what is already linked and bury the real signal.
 - **Generic and short labels are skipped** (`main`, `handler`, `config`, anything under six
-  characters). Two repos both having a `run` is not a dependency.
-- **`--max-fanout` (default 4) caps how many repos one label may join.** A name appearing in
-  a dozen repos is a naming convention; linking it would connect everything to everything.
+  characters), along with the filenames every repo has (`package.json`, `Dockerfile`).
+- **Ubiquitous tokens are skipped.** `PATH`, `HOME`, `NODE_ENV`, `AWS_REGION` and the rest of
+  the OS/CI set are not contracts. Nor is `/`, `/api`, `/health`, `/api/v1`, a filesystem
+  path like `/usr/bin/env`, or an asset URL. An env var must carry an underscore and eight
+  characters; a route must have two segments and something left after `api`/`v1` come off.
+- **A nested repo is walked around.** In a monorepo one registered repo sits inside another;
+  without that guard every token in the inner repo appears in the outer one too.
+- **A proposal that cannot anchor to a real node is dropped**, rather than left to sit
+  pending for ever.
+- **CI config is skipped** (`.github`, `.gitlab`, `.circleci`). Two repos sharing a build
+  secret name share an employer, not a contract.
+- **`--max-fanout` (default 4) caps how many repos one token may join.** A name appearing in
+  a dozen repos is a convention; linking it would connect everything to everything.
 
-It matches names, not behaviour. It cannot see an HTTP call whose URL is assembled at
-runtime, and it will happily match two unrelated classes that share a name. Treat output as
-a list of things to check, not findings.
+Reading is bounded: vendor and build trees are pruned, only known source extensions are
+read, and per-file (256 KB), per-repo (3000 files) and total-byte budgets cap the work.
+
+Treat output as a list of things to check, not findings. A shared route says the two repos
+name the same endpoint — not which one calls which, and not that either is reachable. The
+sharpest remaining false positive is a repo whose published package name collides with a
+public one the other repo genuinely installs from the registry; the evidence names both
+manifest files, so check them before believing a 0.95.
 
 ## Commands
 
@@ -100,7 +138,7 @@ graphify workspace status                      projects, link counts, unresolved
 graphify workspace link <a> <b> [--relation R] [--evidence E]
 graphify workspace unlink <a> <b> [--relation R]
 graphify workspace list [--declared|--inferred]
-graphify workspace infer [--repos a,b] [--relation R] [--max-fanout N] [--apply]
+graphify workspace infer [--repos a,b] [--relation R] [--max-fanout N] [--scan-source] [--apply]
 graphify workspace sync [--declared-only]
 graphify workspace path
 ```

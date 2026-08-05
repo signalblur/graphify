@@ -44,7 +44,8 @@ Turn any folder of files into a navigable knowledge graph with community detecti
 /graphify workspace link "app::X" "api::Y" --relation calls --evidence "mobile calls the action"
 /graphify workspace unlink "app::X" "api::Y"          # remove a declared link
 /graphify workspace list [--declared|--inferred]      # show recorded links
-/graphify workspace infer [--repos a,b] [--apply]     # propose links from label agreement
+/graphify workspace infer [--repos a,b] [--apply]     # propose links from names + package manifests
+/graphify workspace infer --scan-source                # also match shared routes, env vars, GraphQL ops
 /graphify workspace sync [--declared-only]            # re-apply links to the global graph
 ```
 
